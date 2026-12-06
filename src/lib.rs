@@ -18,6 +18,7 @@ pub(crate) mod arrow_scan;
 pub(crate) mod arrow_stream_scan;
 #[cfg(feature = "bench")]
 pub mod baselines;
+pub mod bincol;
 mod block;
 pub mod checksum;
 pub mod columns;
