@@ -7,8 +7,8 @@ use crate::checksum::crc32c;
 use crate::{Error, Result};
 
 use super::{
-    bit_width_u64, get_uleb64, is_null_bit, pack_bits_u64, put_uleb64, read_bits_u64,
-    unpack_tile_u64,
+    bit_width_u64, get_uleb64, is_null_bit, null_word_64, pack_bits_u64, put_uleb64,
+    read_bits_u64, tail_valid_mask, unpack_tile_u64,
 };
 
 pub const VBD1_MAGIC: &[u8; 4] = b"VBD1";
@@ -293,6 +293,38 @@ impl DictBytesBlock {
         Ok(())
     }
 
+    /// Read a single `u16` dictionary code at `row` in $O(1)$.
+    #[inline]
+    pub fn read_code(blob: &[u8], row: usize) -> Result<u16> {
+        let (hdr, _, _, codes_bytes) = Self::split_sections(blob)?;
+        if row >= hdr.row_count as usize {
+            return Err(Error::InvalidOption("row index out of bounds"));
+        }
+        Ok(read_bits_u64(codes_bytes, row, hdr.code_width)? as u16)
+    }
+
+    /// Unpack up to 256 consecutive dictionary codes starting at `start_row` into stack `dst`.
+    /// Returns the number of unpacked codes (`0` when `start_row >= row_count`).
+    #[inline]
+    pub fn unpack_codes_tile_256(
+        blob: &[u8],
+        start_row: usize,
+        dst: &mut [u16; 256],
+    ) -> Result<usize> {
+        let (hdr, _, _, codes_bytes) = Self::split_sections(blob)?;
+        let n = hdr.row_count as usize;
+        if start_row >= n {
+            return Ok(0);
+        }
+        let cnt = (n - start_row).min(256);
+        let mut u_buf = [0u64; 256];
+        unpack_tile_u64(codes_bytes, start_row, cnt, hdr.code_width, &mut u_buf)?;
+        for i in 0..cnt {
+            dst[i] = u_buf[i] as u16;
+        }
+        Ok(cnt)
+    }
+
     /// Binary search the sorted front-coded dictionary for `target`, returning its `u16` code if present.
     pub fn find_code_eq(blob: &[u8], target: &[u8]) -> Result<Option<u16>> {
         let (hdr, dict_bytes, restarts, _) = Self::split_sections(blob)?;
@@ -405,5 +437,202 @@ impl DictBytesBlock {
                 }
             }
         })
+    }
+
+    #[inline]
+    fn write_constant_code_mask(
+        n: usize,
+        matched: bool,
+        null_bitmap: Option<&[u8]>,
+        mask: &mut [u64],
+        intersect: bool,
+    ) -> bool {
+        let words = n.div_ceil(64);
+        if !matched {
+            mask[..words].fill(0);
+            return false;
+        }
+        let mut any = 0u64;
+        for w in 0..words {
+            let cnt = (n - w * 64).min(64);
+            let word = tail_valid_mask(cnt) & !null_word_64(null_bitmap, w);
+            if intersect {
+                mask[w] &= word;
+            } else {
+                mask[w] = word;
+            }
+            any |= mask[w];
+        }
+        any != 0
+    }
+
+    /// Equality filter into a caller-provided 64-bit word bitmask (`words = row_count.div_ceil(64)`).
+    /// When `intersect == true`, skips words where `mask[w] == 0` and ANDs into existing bits.
+    /// Returns `true` if any bit remains set in `mask[..words]`.
+    pub fn filter_eq_mask(
+        blob: &[u8],
+        target: &[u8],
+        null_bitmap: Option<&[u8]>,
+        mask: &mut [u64],
+        intersect: bool,
+    ) -> Result<bool> {
+        let (hdr, _, _, codes_bytes) = Self::split_sections(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if mask.len() < words {
+            return Err(Error::InvalidOption("mask slice shorter than VBD1 words"));
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        let Some(target_code) = Self::find_code_eq(blob, target)? else {
+            mask[..words].fill(0);
+            return Ok(false);
+        };
+        let width = hdr.code_width;
+        if width == 0 {
+            return Ok(Self::write_constant_code_mask(
+                n,
+                target_code == 0,
+                null_bitmap,
+                mask,
+                intersect,
+            ));
+        }
+
+        let target_u64 = u64::from(target_code);
+        let code_mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let width_usize = width as usize;
+        let mut any = 0u64;
+        for w in 0..words {
+            if intersect && mask[w] == 0 {
+                continue;
+            }
+            let base = w * 64;
+            let cnt = (n - base).min(64);
+            let valid = tail_valid_mask(cnt);
+            let mut word = 0u64;
+            let start_bit = base * width_usize;
+            let last_bit = start_bit + (cnt - 1) * width_usize;
+            if width <= 57 && ((last_bit >> 3) + 8) <= codes_bytes.len() {
+                let mut bit_pos = start_bit;
+                for b in 0..cnt {
+                    let byte_idx = bit_pos >> 3;
+                    let shift = (bit_pos & 7) as u32;
+                    let raw =
+                        u64::from_le_bytes(codes_bytes[byte_idx..byte_idx + 8].try_into().unwrap());
+                    let code = (raw >> shift) & code_mask;
+                    word |= u64::from(code == target_u64) << b;
+                    bit_pos += width_usize;
+                }
+            } else {
+                for b in 0..cnt {
+                    let code = read_bits_u64(codes_bytes, base + b, width)?;
+                    word |= u64::from(code == target_u64) << b;
+                }
+            }
+            word &= !null_word_64(null_bitmap, w) & valid;
+            if intersect {
+                mask[w] &= word;
+            } else {
+                mask[w] = word;
+            }
+            any |= mask[w];
+        }
+        Ok(any != 0)
+    }
+
+    /// Evaluate an arbitrary dictionary predicate once per unique entry (`<= 4096`), then write
+    /// or intersect matching non-null row bits into `mask[..row_count.div_ceil(64)]`.
+    pub fn filter_pred_dict_mask(
+        blob: &[u8],
+        mut pred: impl FnMut(&[u8]) -> bool,
+        null_bitmap: Option<&[u8]>,
+        mask: &mut [u64],
+        intersect: bool,
+    ) -> Result<bool> {
+        let (hdr, dict_bytes, _, codes_bytes) = Self::split_sections(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if mask.len() < words {
+            return Err(Error::InvalidOption("mask slice shorter than VBD1 words"));
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        let dict_len = hdr.dict_len as usize;
+        let mut match_bits = [0u64; 64];
+        let mut any_match = false;
+        let mut pos = 0usize;
+        let mut cur = Vec::with_capacity(64);
+        for code in 0..dict_len {
+            let common = get_uleb64(dict_bytes, &mut pos)? as usize;
+            let slen = get_uleb64(dict_bytes, &mut pos)? as usize;
+            if common > cur.len() {
+                return Err(Error::InvalidFrame("VBD1 prefix exceeds previous entry"));
+            }
+            cur.truncate(common);
+            let end = pos.checked_add(slen).ok_or(Error::SizeOverflow)?;
+            cur.extend_from_slice(dict_bytes.get(pos..end).ok_or(Error::Truncated)?);
+            pos = end;
+            if pred(&cur) {
+                match_bits[code >> 6] |= 1u64 << (code & 63);
+                any_match = true;
+            }
+        }
+        if !any_match {
+            mask[..words].fill(0);
+            return Ok(false);
+        }
+        let width = hdr.code_width;
+        if width == 0 {
+            return Ok(Self::write_constant_code_mask(
+                n,
+                (match_bits[0] & 1) != 0,
+                null_bitmap,
+                mask,
+                intersect,
+            ));
+        }
+
+        let code_mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let width_usize = width as usize;
+        let mut any = 0u64;
+        for w in 0..words {
+            if intersect && mask[w] == 0 {
+                continue;
+            }
+            let base = w * 64;
+            let cnt = (n - base).min(64);
+            let valid = tail_valid_mask(cnt);
+            let mut word = 0u64;
+            let start_bit = base * width_usize;
+            let last_bit = start_bit + (cnt - 1) * width_usize;
+            if width <= 57 && ((last_bit >> 3) + 8) <= codes_bytes.len() {
+                let mut bit_pos = start_bit;
+                for b in 0..cnt {
+                    let byte_idx = bit_pos >> 3;
+                    let shift = (bit_pos & 7) as u32;
+                    let raw =
+                        u64::from_le_bytes(codes_bytes[byte_idx..byte_idx + 8].try_into().unwrap());
+                    let ci = ((raw >> shift) & code_mask) as usize;
+                    word |= ((match_bits[ci >> 6] >> (ci & 63)) & 1) << b;
+                    bit_pos += width_usize;
+                }
+            } else {
+                for b in 0..cnt {
+                    let ci = read_bits_u64(codes_bytes, base + b, width)? as usize;
+                    word |= ((match_bits[ci >> 6] >> (ci & 63)) & 1) << b;
+                }
+            }
+            word &= !null_word_64(null_bitmap, w) & valid;
+            if intersect {
+                mask[w] &= word;
+            } else {
+                mask[w] = word;
+            }
+            any |= mask[w];
+        }
+        Ok(any != 0)
     }
 }

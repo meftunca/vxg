@@ -182,6 +182,19 @@ pub fn unpack_tile_u64(
     }
     let mask = (1u64 << width) - 1;
     let mut bit_pos = start_bit;
+    if width <= 57 && count > 0 {
+        let last_bit = start_bit + (count - 1) * (width as usize);
+        if ((last_bit >> 3) + 8) <= buf.len() {
+            for slot in dst[..count].iter_mut() {
+                let byte_idx = bit_pos >> 3;
+                let shift = (bit_pos & 7) as u32;
+                let w = u64::from_le_bytes(buf[byte_idx..byte_idx + 8].try_into().unwrap());
+                *slot = (w >> shift) & mask;
+                bit_pos += width as usize;
+            }
+            return Ok(());
+        }
+    }
     for slot in dst[..count].iter_mut() {
         let byte_idx = bit_pos >> 3;
         let shift = (bit_pos & 7) as u32;
@@ -204,6 +217,39 @@ pub fn unpack_tile_u64(
         bit_pos += width as usize;
     }
     Ok(())
+}
+
+/// Bitmask for `rem_rows` valid trailing bits in a 64-row word (`1` = valid, `0` = padding).
+#[inline(always)]
+pub const fn tail_valid_mask(rem_rows: usize) -> u64 {
+    if rem_rows >= 64 {
+        u64::MAX
+    } else if rem_rows == 0 {
+        0
+    } else {
+        (1u64 << rem_rows) - 1
+    }
+}
+
+/// Load 64 little-endian null bits at word index `word_idx` (`word_idx * 8` byte offset).
+/// Bit `1` = NULL, bit `0` = non-null; returns `0` when absent or past EOF.
+#[inline(always)]
+pub fn null_word_64(null_bitmap_le: Option<&[u8]>, word_idx: usize) -> u64 {
+    let Some(bytes) = null_bitmap_le else {
+        return 0;
+    };
+    let off = word_idx.saturating_mul(8);
+    if off >= bytes.len() {
+        return 0;
+    }
+    if off + 8 <= bytes.len() {
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        let rem = bytes.len() - off;
+        buf[..rem].copy_from_slice(&bytes[off..off + rem]);
+        u64::from_le_bytes(buf)
+    }
 }
 
 /// Check bit `row` in an optional little-endian `[u64]` byte-backed null bitmap.

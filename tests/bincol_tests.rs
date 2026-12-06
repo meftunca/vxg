@@ -1,6 +1,6 @@
 use vxg::bincol::{
-    pack_bits_u64, read_bits_u64, unpack_tile_u64, DictBytesBlock, Int64Block, Int64Cmp,
-    Int64Model, SortedLeafPage,
+    is_null_bit, pack_bits_u64, read_bits_u64, unpack_tile_u64, DictBytesBlock, Int64Block,
+    Int64Cmp, Int64Model, SortedLeafPage,
 };
 use vxg::Error;
 
@@ -265,4 +265,249 @@ fn sorted_leaf_page_int64_and_front_coded() {
     assert!(!SortedLeafPage::lookup_key(&g_blob, b"org_acme/missing", &mut got_ctids).unwrap());
     assert_eq!(SortedLeafPage::count_key(&g_blob, b"org_acme/missing").unwrap(), 0);
     assert_eq!(SortedLeafPage::decode_all_generic(&g_blob).unwrap(), generic);
+}
+
+fn mask_to_indices(mask: &[u64], n: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for r in 0..n {
+        if ((mask[r >> 6] >> (r & 63)) & 1) != 0 {
+            out.push(r as u32);
+        }
+    }
+    out
+}
+
+fn ref_agg(
+    vals: &[i64],
+    nb: Option<&[u8]>,
+    pre_mask: Option<&[u64]>,
+    cmp: Int64Cmp,
+) -> (i128, u64, Option<(i64, i64)>) {
+    let mut sum = 0i128;
+    let mut cnt = 0u64;
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for (r, &v) in vals.iter().enumerate() {
+        if is_null_bit(nb, r) {
+            continue;
+        }
+        if let Some(m) = pre_mask {
+            if ((m[r >> 6] >> (r & 63)) & 1) == 0 {
+                continue;
+            }
+        }
+        if !cmp.matches(v) {
+            continue;
+        }
+        sum += v as i128;
+        cnt += 1;
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (sum, cnt, (cnt > 0).then_some((lo, hi)))
+}
+
+#[test]
+fn bincol_mask_filter_and_fused_agg_all_models_and_sizes() {
+    let cases_cmps = [
+        Int64Cmp::Eq(2000),
+        Int64Cmp::Ne(2000),
+        Int64Cmp::Lt(0),
+        Int64Cmp::Le(i64::MIN + 10),
+        Int64Cmp::Gt(i64::MAX - 10),
+        Int64Cmp::Ge(5000),
+        Int64Cmp::Between(2000, 7000),
+        Int64Cmp::Between(500, 100), // inverted empty range
+        Int64Cmp::Between(i64::MIN, i64::MAX),
+    ];
+
+    for n in [0usize, 1, 63, 64, 65, 255, 256, 257, 1000] {
+        let mut null_bytes = vec![0u8; n.div_ceil(8)];
+        for r in (0..n).step_by(7) {
+            null_bytes[r >> 3] |= 1u8 << (r & 7);
+        }
+        let mut pre_mask = vec![0u64; n.div_ceil(64).max(1)];
+        for r in 0..n {
+            if r % 3 != 1 {
+                pre_mask[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+
+        // Test all 4 models including `(g * 37) % 10000` (PforDelta256 when >= 256 rows)
+        let const_vals = vec![2500i64; n];
+        let affine_vals: Vec<i64> = (0..n).map(|g| 1000 + (g as i64) * 5).collect();
+        let bitpacked_vals: Vec<i64> = (0..n)
+            .map(|g| {
+                let h = (g as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(13);
+                (h % 9500) as i64
+            })
+            .collect();
+        let pfor_pattern: Vec<i64> = (0..n).map(|g| (((g + 1) * 37) % 10000) as i64).collect();
+        let extreme_vals: Vec<i64> = (0..n)
+            .map(|g| match g % 4 {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => 4200,
+                _ => -17,
+            })
+            .collect();
+
+        for vals in [
+            const_vals,
+            affine_vals,
+            bitpacked_vals,
+            pfor_pattern,
+            extreme_vals,
+        ] {
+            let blob = Int64Block::encode(&vals);
+            let words = n.div_ceil(64);
+            for nb_opt in [None, Some(null_bytes.as_slice())] {
+                // Unfiltered agg_masked with pre_mask
+                if words > 0 {
+                    let got_agg = Int64Block::agg_masked(&blob, nb_opt, &pre_mask).unwrap();
+                    let exp_agg =
+                        ref_agg(&vals, nb_opt, Some(&pre_mask), Int64Cmp::Between(i64::MIN, i64::MAX));
+                    assert_eq!(got_agg, exp_agg, "agg_masked n={n}");
+
+                    let mut visited = Vec::new();
+                    Int64Block::for_each_masked(&blob, nb_opt, &pre_mask, |r, v| {
+                        visited.push((r, v));
+                    })
+                    .unwrap();
+                    let exp_vis: Vec<(usize, i64)> = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(r, _)| !is_null_bit(nb_opt, r) && r % 3 != 1)
+                        .map(|(r, &v)| (r, v))
+                        .collect();
+                    assert_eq!(visited, exp_vis, "for_each_masked n={n}");
+                }
+
+                for &cmp in &cases_cmps {
+                    let mut mask = vec![u64::MAX; words.max(1)];
+                    let any = Int64Block::filter_mask(&blob, cmp, nb_opt, &mut mask, false).unwrap();
+                    let exp_idx: Vec<u32> = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(r, &v)| !is_null_bit(nb_opt, r) && cmp.matches(v))
+                        .map(|(r, _)| r as u32)
+                        .collect();
+                    assert_eq!(any, !exp_idx.is_empty());
+                    assert_eq!(mask_to_indices(&mask, n), exp_idx, "filter_mask n={n} cmp={cmp:?}");
+
+                    let mut mask_inter = pre_mask.clone();
+                    let any_i =
+                        Int64Block::filter_mask(&blob, cmp, nb_opt, &mut mask_inter, true).unwrap();
+                    let exp_inter: Vec<u32> = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(r, &v)| {
+                            !is_null_bit(nb_opt, r) && (r % 3 != 1) && cmp.matches(v)
+                        })
+                        .map(|(r, _)| r as u32)
+                        .collect();
+                    assert_eq!(any_i, !exp_inter.is_empty());
+                    assert_eq!(mask_to_indices(&mask_inter, n), exp_inter);
+
+                    assert_eq!(
+                        Int64Block::filter_and_agg_masked(&blob, cmp, nb_opt, None).unwrap(),
+                        ref_agg(&vals, nb_opt, None, cmp),
+                        "fused unfiltered n={n} cmp={cmp:?}"
+                    );
+                    if words > 0 {
+                        assert_eq!(
+                            Int64Block::filter_and_agg_masked(&blob, cmp, nb_opt, Some(&pre_mask))
+                                .unwrap(),
+                            ref_agg(&vals, nb_opt, Some(&pre_mask), cmp),
+                            "fused masked n={n} cmp={cmp:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dict_bytes_block_mask_filters_and_tile_unpack_all_widths() {
+    for dict_len in [1usize, 5, 300] {
+        let dict_strs: Vec<Vec<u8>> = (0..dict_len)
+            .map(|i| format!("region-{:04}", i).into_bytes())
+            .collect();
+        let dict_refs: Vec<&[u8]> = dict_strs.iter().map(Vec::as_slice).collect();
+        for n in [0usize, 1, 63, 64, 65, 256, 700] {
+            let codes: Vec<u16> = (0..n).map(|i| (i % dict_len) as u16).collect();
+            let blob = DictBytesBlock::encode(&dict_refs, &codes).unwrap();
+            let words = n.div_ceil(64);
+
+            // Tile unpack + read_code parity
+            let mut tile = [0u16; 256];
+            let mut pos = 0usize;
+            while pos < n {
+                let got = DictBytesBlock::unpack_codes_tile_256(&blob, pos, &mut tile).unwrap();
+                assert_eq!(got, (n - pos).min(256));
+                for j in 0..got {
+                    let single = DictBytesBlock::read_code(&blob, pos + j).unwrap();
+                    assert_eq!(tile[j], single);
+                }
+                pos += got;
+            }
+            assert_eq!(
+                DictBytesBlock::unpack_codes_tile_256(&blob, n, &mut tile).unwrap(),
+                0
+            );
+
+            let mut null_bytes = vec![0u8; n.div_ceil(8)];
+            for r in (0..n).step_by(6) {
+                null_bytes[r >> 3] |= 1u8 << (r & 7);
+            }
+            let mut pre = vec![0u64; words.max(1)];
+            for r in 0..n {
+                if r % 2 == 0 {
+                    pre[r >> 6] |= 1u64 << (r & 63);
+                }
+            }
+
+            let target = b"region-0000";
+            for nb_opt in [None, Some(null_bytes.as_slice())] {
+                let mut m1 = vec![u64::MAX; words.max(1)];
+                let any1 = DictBytesBlock::filter_eq_mask(&blob, target, nb_opt, &mut m1, false)
+                    .unwrap();
+                let exp1: Vec<u32> = (0..n)
+                    .filter(|&r| !is_null_bit(nb_opt, r) && dict_refs[codes[r] as usize] == target)
+                    .map(|r| r as u32)
+                    .collect();
+                assert_eq!(any1, !exp1.is_empty());
+                assert_eq!(mask_to_indices(&m1, n), exp1);
+
+                let mut m2 = pre.clone();
+                let any2 = DictBytesBlock::filter_pred_dict_mask(
+                    &blob,
+                    |s| s.ends_with(b"0000") || s.ends_with(b"0002"),
+                    nb_opt,
+                    &mut m2,
+                    true,
+                )
+                .unwrap();
+                let exp2: Vec<u32> = (0..n)
+                    .filter(|&r| {
+                        !is_null_bit(nb_opt, r)
+                            && (r % 2 == 0)
+                            && (dict_refs[codes[r] as usize].ends_with(b"0000")
+                                || dict_refs[codes[r] as usize].ends_with(b"0002"))
+                    })
+                    .map(|r| r as u32)
+                    .collect();
+                assert_eq!(any2, !exp2.is_empty());
+                assert_eq!(mask_to_indices(&m2, n), exp2);
+
+                let mut m3 = vec![u64::MAX; words.max(1)];
+                assert!(
+                    !DictBytesBlock::filter_eq_mask(&blob, b"absent-key", nb_opt, &mut m3, false)
+                        .unwrap()
+                );
+                assert!(m3[..words].iter().all(|&w| w == 0));
+            }
+        }
+    }
 }

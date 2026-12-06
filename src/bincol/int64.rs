@@ -4,8 +4,8 @@ use crate::checksum::crc32c;
 use crate::{Error, Result};
 
 use super::{
-    bit_width_u64, get_uleb64, is_null_bit, pack_bits_u64, put_uleb64, read_bits_u64,
-    unpack_tile_u64, zigzag_decode_i64, zigzag_encode_i64,
+    bit_width_u64, get_uleb64, is_null_bit, null_word_64, pack_bits_u64, put_uleb64,
+    read_bits_u64, tail_valid_mask, unpack_tile_u64, zigzag_decode_i64, zigzag_encode_i64,
 };
 
 pub const VBI1_MAGIC: &[u8; 4] = b"VBI1";
@@ -96,6 +96,11 @@ impl Int64Cmp {
             Self::Between(lo, hi) => lo <= min_v && max_v <= hi,
         }
     }
+}
+
+#[inline(always)]
+fn matches_between_fast(v: i64, lo: i64, span: u64) -> bool {
+    (v as u64).wrapping_sub(lo as u64) <= span
 }
 
 pub struct Int64Block;
@@ -391,6 +396,10 @@ impl Int64Block {
 
         let start_row = frame_idx * PFOR_FRAME_ROWS;
         let frame_rows = (total_rows - start_row).min(PFOR_FRAME_ROWS);
+        if bw == 0 && exc_count == 0 {
+            out_buf[..frame_rows].fill(first);
+            return Ok((frame_rows, fmin, fmax));
+        }
         let steps = frame_rows.saturating_sub(1);
         let stream_base = 4 + num_frames * PFOR_FRAME_HDR_LEN;
         let frame_end = if frame_idx + 1 < num_frames {
@@ -426,9 +435,9 @@ impl Int64Block {
 
         out_buf[0] = first;
         let mut cur = first;
-        for k in 0..steps {
-            cur = cur.wrapping_add(zigzag_decode_i64(zz_buf[k]));
-            out_buf[k + 1] = cur;
+        for (dst, &zz) in out_buf[1..frame_rows].iter_mut().zip(&zz_buf[..steps]) {
+            cur = cur.wrapping_add(zigzag_decode_i64(zz));
+            *dst = cur;
         }
         Ok((frame_rows, fmin, fmax))
     }
@@ -812,6 +821,765 @@ impl Int64Block {
                 Ok(())
             }
         }
+    }
+
+    #[inline]
+    fn write_all_valid_mask(
+        n: usize,
+        null_bitmap: Option<&[u8]>,
+        mask: &mut [u64],
+        intersect: bool,
+    ) -> bool {
+        let words = n.div_ceil(64);
+        let mut any = 0u64;
+        for w in 0..words {
+            let rem = (n - w * 64).min(64);
+            let word = tail_valid_mask(rem) & !null_word_64(null_bitmap, w);
+            if intersect {
+                mask[w] &= word;
+            } else {
+                mask[w] = word;
+            }
+            any |= mask[w];
+        }
+        any != 0
+    }
+
+    /// Evaluate a numeric predicate directly on compressed bytes into a 64-bit word bitmask
+    /// (`words = row_count.div_ceil(64)`). When `intersect == true`, skips words/frames whose
+    /// bits are already all zero and ANDs matching bits into `mask`. Returns `true` if any bit matches.
+    pub fn filter_mask(
+        blob: &[u8],
+        cmp: Int64Cmp,
+        null_bitmap: Option<&[u8]>,
+        mask: &mut [u64],
+        intersect: bool,
+    ) -> Result<bool> {
+        let hdr = Self::header(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if mask.len() < words {
+            return Err(Error::InvalidOption("mask slice shorter than VBI1 words"));
+        }
+        if n == 0 || !cmp.overlaps_range(hdr.min_i64, hdr.max_i64) {
+            mask[..words].fill(0);
+            return Ok(false);
+        }
+        if cmp.fully_covered_by(hdr.min_i64, hdr.max_i64) {
+            return Ok(Self::write_all_valid_mask(n, null_bitmap, mask, intersect));
+        }
+
+        let body = &blob[VBI1_HEADER_LEN..];
+        match hdr.model {
+            Int64Model::Constant => Ok(false),
+            Int64Model::Affine => {
+                if body.len() < 16 {
+                    return Err(Error::Truncated);
+                }
+                let first = i64::from_le_bytes(body[0..8].try_into().unwrap());
+                let step = i64::from_le_bytes(body[8..16].try_into().unwrap());
+                if let Int64Cmp::Eq(target) = cmp {
+                    let mut hit_row = None;
+                    if step == 0 {
+                        if first == target {
+                            return Ok(Self::write_all_valid_mask(n, null_bitmap, mask, intersect));
+                        }
+                    } else {
+                        let diff = (target as i128) - (first as i128);
+                        let s128 = step as i128;
+                        if diff % s128 == 0 {
+                            let idx = diff / s128;
+                            if idx >= 0 && idx < n as i128 {
+                                let r = idx as usize;
+                                if !is_null_bit(null_bitmap, r) {
+                                    hit_row = Some(r);
+                                }
+                            }
+                        }
+                    }
+                    let mut matched = false;
+                    if let Some(r) = hit_row {
+                        let hw = r >> 6;
+                        let bit = 1u64 << (r & 63);
+                        let keep = !intersect || (mask[hw] & bit) != 0;
+                        mask[..words].fill(0);
+                        if keep {
+                            mask[hw] = bit;
+                            matched = true;
+                        }
+                    } else {
+                        mask[..words].fill(0);
+                    }
+                    return Ok(matched);
+                }
+                let mut any = 0u64;
+                for w in 0..words {
+                    if intersect && mask[w] == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    let cnt = (n - base).min(64);
+                    let mut word = 0u64;
+                    for b in 0..cnt {
+                        let v = first.wrapping_add(((base + b) as i64).wrapping_mul(step));
+                        word |= u64::from(cmp.matches(v)) << b;
+                    }
+                    word &= !null_word_64(null_bitmap, w) & tail_valid_mask(cnt);
+                    if intersect {
+                        mask[w] &= word;
+                    } else {
+                        mask[w] = word;
+                    }
+                    any |= mask[w];
+                }
+                Ok(any != 0)
+            }
+            Int64Model::BitPacked => {
+                let min_v = hdr.min_i64;
+                let max_u = (hdr.max_i64 as u64).wrapping_sub(min_v as u64);
+                let mut u_buf = [0u64; PFOR_FRAME_ROWS];
+                let mut any = 0u64;
+                for w in 0..words {
+                    if intersect && mask[w] == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    let cnt = (n - base).min(64);
+                    unpack_tile_u64(body, base, cnt, hdr.bit_width, &mut u_buf)?;
+                    let mut word = 0u64;
+                    match cmp {
+                        Int64Cmp::Eq(x) => {
+                            if x >= min_v && x <= hdr.max_i64 {
+                                let tx = (x as u64).wrapping_sub(min_v as u64);
+                                for b in 0..cnt {
+                                    word |= u64::from(u_buf[b] == tx) << b;
+                                }
+                            }
+                        }
+                        Int64Cmp::Between(lo, hi) => {
+                            if lo <= hi {
+                                let u_lo = if lo <= min_v {
+                                    0u64
+                                } else {
+                                    (lo as u64).wrapping_sub(min_v as u64)
+                                };
+                                let u_hi = if hi >= hdr.max_i64 {
+                                    max_u
+                                } else {
+                                    (hi as u64).wrapping_sub(min_v as u64)
+                                };
+                                if u_lo <= u_hi {
+                                    let span = u_hi - u_lo;
+                                    for b in 0..cnt {
+                                        word |= u64::from(u_buf[b].wrapping_sub(u_lo) <= span) << b;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            for b in 0..cnt {
+                                let v = (min_v as u64).wrapping_add(u_buf[b]) as i64;
+                                word |= u64::from(cmp.matches(v)) << b;
+                            }
+                        }
+                    }
+                    word &= !null_word_64(null_bitmap, w) & tail_valid_mask(cnt);
+                    if intersect {
+                        mask[w] &= word;
+                    } else {
+                        mask[w] = word;
+                    }
+                    any |= mask[w];
+                }
+                Ok(any != 0)
+            }
+            Int64Model::PforDelta256 => {
+                if body.len() < 4 {
+                    return Err(Error::Truncated);
+                }
+                let num_frames = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let mut frame_vals = [0i64; PFOR_FRAME_ROWS];
+                let mut any = 0u64;
+                for frame_idx in 0..num_frames {
+                    let w0 = frame_idx * 4;
+                    if w0 >= words {
+                        break;
+                    }
+                    let w_end = (w0 + 4).min(words);
+                    if intersect && mask[w0..w_end].iter().all(|&x| x == 0) {
+                        continue;
+                    }
+                    let hdr_off = 4 + frame_idx * PFOR_FRAME_HDR_LEN;
+                    let fhdr = body
+                        .get(hdr_off..hdr_off + PFOR_FRAME_HDR_LEN)
+                        .ok_or(Error::Truncated)?;
+                    let fmin = i64::from_le_bytes(fhdr[8..16].try_into().unwrap());
+                    let fmax = i64::from_le_bytes(fhdr[16..24].try_into().unwrap());
+                    if !cmp.overlaps_range(fmin, fmax) {
+                        mask[w0..w_end].fill(0);
+                        continue;
+                    }
+                    if cmp.fully_covered_by(fmin, fmax) {
+                        for w in w0..w_end {
+                            let rem = (n - w * 64).min(64);
+                            let word = tail_valid_mask(rem) & !null_word_64(null_bitmap, w);
+                            if intersect {
+                                mask[w] &= word;
+                            } else {
+                                mask[w] = word;
+                            }
+                            any |= mask[w];
+                        }
+                        continue;
+                    }
+                    let (frame_rows, _, _) =
+                        Self::decode_pfor_frame(body, num_frames, frame_idx, n, &mut frame_vals)?;
+                    for k in 0..(w_end - w0) {
+                        let w = w0 + k;
+                        if intersect && mask[w] == 0 {
+                            continue;
+                        }
+                        let local_base = k * 64;
+                        let cnt = (frame_rows - local_base).min(64);
+                        let slice = &frame_vals[local_base..local_base + cnt];
+                        let mut word = 0u64;
+                        match cmp {
+                            Int64Cmp::Between(lo, hi) if lo <= hi => {
+                                let span = (hi as u64).wrapping_sub(lo as u64);
+                                for (b, &v) in slice.iter().enumerate() {
+                                    word |= u64::from(matches_between_fast(v, lo, span)) << b;
+                                }
+                            }
+                            _ => {
+                                for (b, &v) in slice.iter().enumerate() {
+                                    word |= u64::from(cmp.matches(v)) << b;
+                                }
+                            }
+                        }
+                        word &= !null_word_64(null_bitmap, w) & tail_valid_mask(cnt);
+                        if intersect {
+                            mask[w] &= word;
+                        } else {
+                            mask[w] = word;
+                        }
+                        any |= mask[w];
+                    }
+                }
+                Ok(any != 0)
+            }
+        }
+    }
+
+    /// Visit every non-null row `(row_idx, value)` whose bit is set in `mask[..row_count.div_ceil(64)]`.
+    /// Each `PforDelta256` frame is decoded at most ONCE (and skipped completely if all 4 mask words are 0).
+    pub fn for_each_masked(
+        blob: &[u8],
+        null_bitmap: Option<&[u8]>,
+        mask: &[u64],
+        mut f: impl FnMut(usize, i64),
+    ) -> Result<()> {
+        let hdr = Self::header(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if n == 0 {
+            return Ok(());
+        }
+        if mask.len() < words {
+            return Err(Error::InvalidOption("mask slice shorter than VBI1 words"));
+        }
+        let body = &blob[VBI1_HEADER_LEN..];
+        match hdr.model {
+            Int64Model::Constant => {
+                let c = hdr.min_i64;
+                for w in 0..words {
+                    let rem = (n - w * 64).min(64);
+                    let mut m = mask[w] & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                    let base = w * 64;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        f(base + b, c);
+                        m &= m - 1;
+                    }
+                }
+            }
+            Int64Model::Affine => {
+                if body.len() < 16 {
+                    return Err(Error::Truncated);
+                }
+                let first = i64::from_le_bytes(body[0..8].try_into().unwrap());
+                let step = i64::from_le_bytes(body[8..16].try_into().unwrap());
+                for w in 0..words {
+                    let rem = (n - w * 64).min(64);
+                    let mut m = mask[w] & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                    let base = w * 64;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        let r = base + b;
+                        f(r, first.wrapping_add((r as i64).wrapping_mul(step)));
+                        m &= m - 1;
+                    }
+                }
+            }
+            Int64Model::BitPacked => {
+                let min_u = hdr.min_i64 as u64;
+                let mut u_buf = [0u64; PFOR_FRAME_ROWS];
+                for w in 0..words {
+                    let rem = (n - w * 64).min(64);
+                    let mut m = mask[w] & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    if m.count_ones() <= 16 {
+                        while m != 0 {
+                            let b = m.trailing_zeros() as usize;
+                            let r = base + b;
+                            let off = read_bits_u64(body, r, hdr.bit_width)?;
+                            f(r, min_u.wrapping_add(off) as i64);
+                            m &= m - 1;
+                        }
+                    } else {
+                        unpack_tile_u64(body, base, rem, hdr.bit_width, &mut u_buf)?;
+                        while m != 0 {
+                            let b = m.trailing_zeros() as usize;
+                            f(base + b, min_u.wrapping_add(u_buf[b]) as i64);
+                            m &= m - 1;
+                        }
+                    }
+                }
+            }
+            Int64Model::PforDelta256 => {
+                if body.len() < 4 {
+                    return Err(Error::Truncated);
+                }
+                let num_frames = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let mut frame_vals = [0i64; PFOR_FRAME_ROWS];
+                for frame_idx in 0..num_frames {
+                    let w0 = frame_idx * 4;
+                    if w0 >= words {
+                        break;
+                    }
+                    let w_end = (w0 + 4).min(words);
+                    let mut mw = [0u64; 4];
+                    let mut any = 0u64;
+                    for k in 0..(w_end - w0) {
+                        let w = w0 + k;
+                        let rem = (n - w * 64).min(64);
+                        let active = mask[w] & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                        mw[k] = active;
+                        any |= active;
+                    }
+                    if any == 0 {
+                        continue;
+                    }
+                    Self::decode_pfor_frame(body, num_frames, frame_idx, n, &mut frame_vals)?;
+                    let frame_base = frame_idx * PFOR_FRAME_ROWS;
+                    for k in 0..(w_end - w0) {
+                        let mut m = mw[k];
+                        let base = frame_base + k * 64;
+                        let local_base = k * 64;
+                        while m != 0 {
+                            let b = m.trailing_zeros() as usize;
+                            f(base + b, frame_vals[local_base + b]);
+                            m &= m - 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute exact `(sum, non_null_count, Option<(min, max)>)` for rows whose bit is set in `mask`.
+    pub fn agg_masked(
+        blob: &[u8],
+        null_bitmap: Option<&[u8]>,
+        mask: &[u64],
+    ) -> Result<(i128, u64, Option<(i64, i64)>)> {
+        let hdr = Self::header(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if n == 0 {
+            return Ok((0, 0, None));
+        }
+        if mask.len() < words {
+            return Err(Error::InvalidOption("mask slice shorter than VBI1 words"));
+        }
+        if hdr.model == Int64Model::Constant {
+            let mut cnt = 0u64;
+            for w in 0..words {
+                let rem = (n - w * 64).min(64);
+                let active = mask[w] & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                cnt += u64::from(active.count_ones());
+            }
+            if cnt == 0 {
+                return Ok((0, 0, None));
+            }
+            let v = hdr.min_i64;
+            return Ok(((v as i128) * (cnt as i128), cnt, Some((v, v))));
+        }
+
+        let mut sum = 0i128;
+        let mut cnt = 0u64;
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        Self::for_each_masked(blob, null_bitmap, mask, |_, v| {
+            sum += v as i128;
+            cnt += 1;
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        })?;
+        Ok((sum, cnt, (cnt > 0).then_some((min_v, max_v))))
+    }
+
+    /// Single-pass fused filter + `(sum, non_null_count, Option<(min, max)>)` over compressed bytes.
+    /// When `mask` is `Some(m)`, evaluates only non-null rows with bit set in `m`, decoding each
+    /// matching `PforDelta256` frame ONCE and immediately folding matching rows in L1 cache.
+    pub fn filter_and_agg_masked(
+        blob: &[u8],
+        cmp: Int64Cmp,
+        null_bitmap: Option<&[u8]>,
+        mask: Option<&[u64]>,
+    ) -> Result<(i128, u64, Option<(i64, i64)>)> {
+        let hdr = Self::header(blob)?;
+        let n = hdr.row_count as usize;
+        let words = n.div_ceil(64);
+        if let Some(m) = mask {
+            if m.len() < words {
+                return Err(Error::InvalidOption("mask slice shorter than VBI1 words"));
+            }
+        }
+        if n == 0 || !cmp.overlaps_range(hdr.min_i64, hdr.max_i64) {
+            return Ok((0, 0, None));
+        }
+        if cmp.fully_covered_by(hdr.min_i64, hdr.max_i64) {
+            if let Some(m) = mask {
+                return Self::agg_masked(blob, null_bitmap, m);
+            }
+            let (sum, count) = Self::sum_i128(blob, null_bitmap)?;
+            if count == 0 {
+                return Ok((0, 0, None));
+            }
+            let mm = Self::min_max(blob, null_bitmap)?.map(|(lo, hi, _)| (lo, hi));
+            return Ok((sum, count, mm));
+        }
+
+        let body = &blob[VBI1_HEADER_LEN..];
+        let mut sum = 0i128;
+        let mut cnt = 0u64;
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+
+        match hdr.model {
+            Int64Model::Constant => return Ok((0, 0, None)),
+            Int64Model::Affine => {
+                if body.len() < 16 {
+                    return Err(Error::Truncated);
+                }
+                let first = i64::from_le_bytes(body[0..8].try_into().unwrap());
+                let step = i64::from_le_bytes(body[8..16].try_into().unwrap());
+                if let Int64Cmp::Eq(target) = cmp {
+                    if step == 0 {
+                        if first == target {
+                            let mut active_cnt = 0u64;
+                            for w in 0..words {
+                                let rem = (n - w * 64).min(64);
+                                let base_m = mask.map_or(u64::MAX, |m| m[w]);
+                                let active =
+                                    base_m & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                                active_cnt += u64::from(active.count_ones());
+                            }
+                            if active_cnt > 0 {
+                                return Ok((
+                                    (first as i128) * (active_cnt as i128),
+                                    active_cnt,
+                                    Some((first, first)),
+                                ));
+                            }
+                        }
+                        return Ok((0, 0, None));
+                    }
+                    let diff = (target as i128) - (first as i128);
+                    let s128 = step as i128;
+                    if diff % s128 == 0 {
+                        let idx = diff / s128;
+                        if idx >= 0 && idx < n as i128 {
+                            let r = idx as usize;
+                            let mask_ok = mask.is_none_or(|m| ((m[r >> 6] >> (r & 63)) & 1) != 0);
+                            if mask_ok && !is_null_bit(null_bitmap, r) {
+                                return Ok((target as i128, 1, Some((target, target))));
+                            }
+                        }
+                    }
+                    return Ok((0, 0, None));
+                }
+                for w in 0..words {
+                    let rem = (n - w * 64).min(64);
+                    let base_m = mask.map_or(u64::MAX, |m| m[w]);
+                    let mut m = base_m & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                    let base = w * 64;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        let r = base + b;
+                        let v = first.wrapping_add((r as i64).wrapping_mul(step));
+                        if cmp.matches(v) {
+                            sum += v as i128;
+                            cnt += 1;
+                            if v < min_v {
+                                min_v = v;
+                            }
+                            if v > max_v {
+                                max_v = v;
+                            }
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+            Int64Model::BitPacked => {
+                let min_hdr = hdr.min_i64;
+                let max_u = (hdr.max_i64 as u64).wrapping_sub(min_hdr as u64);
+                let mut u_buf = [0u64; PFOR_FRAME_ROWS];
+                for w in 0..words {
+                    let rem = (n - w * 64).min(64);
+                    let base_m = mask.map_or(u64::MAX, |m| m[w]);
+                    let mut m = base_m & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = w * 64;
+                    if m.count_ones() <= 16 {
+                        while m != 0 {
+                            let b = m.trailing_zeros() as usize;
+                            let off = read_bits_u64(body, base + b, hdr.bit_width)?;
+                            let v = (min_hdr as u64).wrapping_add(off) as i64;
+                            if cmp.matches(v) {
+                                sum += v as i128;
+                                cnt += 1;
+                                if v < min_v {
+                                    min_v = v;
+                                }
+                                if v > max_v {
+                                    max_v = v;
+                                }
+                            }
+                            m &= m - 1;
+                        }
+                    } else {
+                        unpack_tile_u64(body, base, rem, hdr.bit_width, &mut u_buf)?;
+                        match cmp {
+                            Int64Cmp::Between(lo, hi) if lo <= hi => {
+                                let u_lo = if lo <= min_hdr {
+                                    0u64
+                                } else {
+                                    (lo as u64).wrapping_sub(min_hdr as u64)
+                                };
+                                let u_hi = if hi >= hdr.max_i64 {
+                                    max_u
+                                } else {
+                                    (hi as u64).wrapping_sub(min_hdr as u64)
+                                };
+                                if u_lo <= u_hi {
+                                    let span = u_hi - u_lo;
+                                    if m == tail_valid_mask(rem) {
+                                        for &u in &u_buf[..rem] {
+                                            if u.wrapping_sub(u_lo) <= span {
+                                                let v = (min_hdr as u64).wrapping_add(u) as i64;
+                                                sum += v as i128;
+                                                cnt += 1;
+                                                if v < min_v {
+                                                    min_v = v;
+                                                }
+                                                if v > max_v {
+                                                    max_v = v;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        while m != 0 {
+                                            let b = m.trailing_zeros() as usize;
+                                            let u = u_buf[b];
+                                            if u.wrapping_sub(u_lo) <= span {
+                                                let v = (min_hdr as u64).wrapping_add(u) as i64;
+                                                sum += v as i128;
+                                                cnt += 1;
+                                                if v < min_v {
+                                                    min_v = v;
+                                                }
+                                                if v > max_v {
+                                                    max_v = v;
+                                                }
+                                            }
+                                            m &= m - 1;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                while m != 0 {
+                                    let b = m.trailing_zeros() as usize;
+                                    let v = (min_hdr as u64).wrapping_add(u_buf[b]) as i64;
+                                    if cmp.matches(v) {
+                                        sum += v as i128;
+                                        cnt += 1;
+                                        if v < min_v {
+                                            min_v = v;
+                                        }
+                                        if v > max_v {
+                                            max_v = v;
+                                        }
+                                    }
+                                    m &= m - 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Int64Model::PforDelta256 => {
+                if body.len() < 4 {
+                    return Err(Error::Truncated);
+                }
+                let num_frames = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                let mut frame_vals = [0i64; PFOR_FRAME_ROWS];
+                for frame_idx in 0..num_frames {
+                    let w0 = frame_idx * 4;
+                    if w0 >= words {
+                        break;
+                    }
+                    let w_end = (w0 + 4).min(words);
+                    let mut mw = [0u64; 4];
+                    let mut any = 0u64;
+                    for k in 0..(w_end - w0) {
+                        let w = w0 + k;
+                        let rem = (n - w * 64).min(64);
+                        let base_m = mask.map_or(u64::MAX, |m| m[w]);
+                        let active = base_m & !null_word_64(null_bitmap, w) & tail_valid_mask(rem);
+                        mw[k] = active;
+                        any |= active;
+                    }
+                    if any == 0 {
+                        continue;
+                    }
+                    let hdr_off = 4 + frame_idx * PFOR_FRAME_HDR_LEN;
+                    let fhdr = body
+                        .get(hdr_off..hdr_off + PFOR_FRAME_HDR_LEN)
+                        .ok_or(Error::Truncated)?;
+                    let fmin = i64::from_le_bytes(fhdr[8..16].try_into().unwrap());
+                    let fmax = i64::from_le_bytes(fhdr[16..24].try_into().unwrap());
+                    if !cmp.overlaps_range(fmin, fmax) {
+                        continue;
+                    }
+                    let (frame_rows, _, _) =
+                        Self::decode_pfor_frame(body, num_frames, frame_idx, n, &mut frame_vals)?;
+                    if cmp.fully_covered_by(fmin, fmax) {
+                        for k in 0..(w_end - w0) {
+                            let mut m = mw[k];
+                            let local_base = k * 64;
+                            while m != 0 {
+                                let b = m.trailing_zeros() as usize;
+                                let v = frame_vals[local_base + b];
+                                sum += v as i128;
+                                cnt += 1;
+                                if v < min_v {
+                                    min_v = v;
+                                }
+                                if v > max_v {
+                                    max_v = v;
+                                }
+                                m &= m - 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if mask.is_none() && null_bitmap.is_none() {
+                        match cmp {
+                            Int64Cmp::Between(lo, hi) if lo <= hi => {
+                                let span = (hi as u64).wrapping_sub(lo as u64);
+                                for &v in &frame_vals[..frame_rows] {
+                                    if matches_between_fast(v, lo, span) {
+                                        sum += v as i128;
+                                        cnt += 1;
+                                        if v < min_v {
+                                            min_v = v;
+                                        }
+                                        if v > max_v {
+                                            max_v = v;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                for &v in &frame_vals[..frame_rows] {
+                                    if cmp.matches(v) {
+                                        sum += v as i128;
+                                        cnt += 1;
+                                        if v < min_v {
+                                            min_v = v;
+                                        }
+                                        if v > max_v {
+                                            max_v = v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match cmp {
+                            Int64Cmp::Between(lo, hi) if lo <= hi => {
+                                let span = (hi as u64).wrapping_sub(lo as u64);
+                                for k in 0..(w_end - w0) {
+                                    let mut m = mw[k];
+                                    let local_base = k * 64;
+                                    while m != 0 {
+                                        let b = m.trailing_zeros() as usize;
+                                        let v = frame_vals[local_base + b];
+                                        if matches_between_fast(v, lo, span) {
+                                            sum += v as i128;
+                                            cnt += 1;
+                                            if v < min_v {
+                                                min_v = v;
+                                            }
+                                            if v > max_v {
+                                                max_v = v;
+                                            }
+                                        }
+                                        m &= m - 1;
+                                    }
+                                }
+                            }
+                            _ => {
+                                for k in 0..(w_end - w0) {
+                                    let mut m = mw[k];
+                                    let local_base = k * 64;
+                                    while m != 0 {
+                                        let b = m.trailing_zeros() as usize;
+                                        let v = frame_vals[local_base + b];
+                                        if cmp.matches(v) {
+                                            sum += v as i128;
+                                            cnt += 1;
+                                            if v < min_v {
+                                                min_v = v;
+                                            }
+                                            if v > max_v {
+                                                max_v = v;
+                                            }
+                                        }
+                                        m &= m - 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((sum, cnt, (cnt > 0).then_some((min_v, max_v))))
     }
 
     /// Materialize all `i64` values when a downstream caller explicitly requires `&[i64]`.
